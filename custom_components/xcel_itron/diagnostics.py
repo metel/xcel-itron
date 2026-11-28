@@ -30,10 +30,7 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
-    runtime = entry.runtime_data
-    coordinator = runtime.coordinator
-
-    return {
+    diagnostics: dict[str, Any] = {
         "entry": {
             "host": entry.data.get(CONF_HOST),
             "port": entry.data.get(CONF_PORT),
@@ -44,12 +41,28 @@ async def async_get_config_entry_diagnostics(
                 CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
             ),
         },
-        "hardware": asdict(runtime.hardware),
-        "client_lfdi": runtime.client_lfdi,
-        "endpoint_count": len(runtime.endpoints),
-        "sensor_count": len(runtime.specs),
-        "last_update_success": coordinator.last_update_success,
-        "values": {
-            key: _serialize(value) for key, value in (coordinator.data or {}).items()
-        },
     }
+
+    # Diagnostics are also available for entries that failed setup or were
+    # unloaded, where runtime data has not been assigned (or was removed).
+    runtime = getattr(entry, "runtime_data", None)
+    if runtime is None:
+        diagnostics["state"] = entry.state.name
+        diagnostics["reason"] = entry.reason
+        return diagnostics
+
+    coordinator = runtime.coordinator
+    diagnostics.update(
+        {
+            "hardware": asdict(runtime.hardware),
+            "client_lfdi": runtime.client_lfdi,
+            "endpoint_count": len(runtime.endpoints),
+            "sensor_count": len(runtime.specs),
+            "last_update_success": coordinator.last_update_success,
+            "values": {
+                key: _serialize(value)
+                for key, value in (coordinator.data or {}).items()
+            },
+        }
+    )
+    return diagnostics

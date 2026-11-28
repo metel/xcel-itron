@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -112,3 +113,76 @@ def test_invalid_values_return_none() -> None:
 
     assert convert_value("not-a-number", spec) is None
     assert convert_value("", spec) is None
+
+
+def test_none_and_whitespace_values_return_none() -> None:
+    spec = next(
+        item
+        for item in _specs("3.2.50")
+        if item.name == "Current Summation Delivered value"
+    )
+
+    assert convert_value(None, spec) is None  # type: ignore[arg-type]
+    assert convert_value("   ", spec) is None
+
+
+def test_naive_timestamp_gets_utc() -> None:
+    spec = next(
+        item
+        for item in _specs("3.2.50")
+        if item.name == "Current Summation Delivered start"
+    )
+
+    assert convert_value("2024-01-01T00:00:00", spec) == datetime(
+        2024, 1, 1, tzinfo=UTC
+    )
+
+
+def test_invalid_timestamp_returns_none() -> None:
+    spec = next(
+        item
+        for item in _specs("3.2.50")
+        if item.name == "Current Summation Delivered start"
+    )
+
+    assert convert_value("not-a-date", spec) is None
+
+
+def test_timestamp_fallback_parse_error_returns_none() -> None:
+    spec = next(
+        item
+        for item in _specs("3.2.50")
+        if item.name == "Current Summation Delivered start"
+    )
+
+    with patch(
+        "custom_components.xcel_itron.sensor.dt_util.parse_datetime",
+        side_effect=[None, TypeError("boom")],
+    ):
+        assert convert_value("2024-01-01T00:00:00Z", spec) is None
+
+
+def test_unknown_device_and_state_classes_are_ignored() -> None:
+    endpoints = normalize_endpoints(
+        [
+            {
+                "Test": {
+                    "url": "/test",
+                    "tags": {
+                        "value": {
+                            "entity_type": "sensor",
+                            "device_class": "not_a_device_class",
+                            "state_class": "not_a_state_class",
+                            "unit_of_measurement": "W",
+                        }
+                    },
+                }
+            }
+        ]
+    )
+
+    specs = build_sensor_specs(endpoints)
+
+    assert specs[0].device_class is None
+    assert specs[0].state_class is None
+    assert specs[0].value_type == "number"

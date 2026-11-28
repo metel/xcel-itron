@@ -8,6 +8,7 @@ from datetime import timedelta
 from typing import Any
 from xml.etree.ElementTree import ParseError
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
@@ -41,20 +42,22 @@ class XcelItronCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         endpoints: list[EndpointConfig],
         specs: list[SensorSpec],
         update_interval: timedelta,
-        entry_id: str,
+        config_entry: ConfigEntry,
         client_lfdi: str,
     ) -> None:
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=DOMAIN,
             update_interval=update_interval,
         )
         self.client = client
         self._endpoints = endpoints
         self._specs = {spec.data_key: spec for spec in specs}
-        self._entry_id = entry_id
+        self._entry_id = config_entry.entry_id
         self._client_lfdi = client_lfdi
+        self._failing_endpoints: set[str] = set()
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch every endpoint and convert the readings."""
@@ -70,7 +73,7 @@ class XcelItronCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         values: dict[str, Any] = {}
-        errors: list[tuple[str, BaseException]] = []
+        errors: list[tuple[str, Exception]] = []
         auth_error: MeterAuthError | None = None
 
         for endpoint, result in zip(self._endpoints, results, strict=True):
@@ -79,6 +82,10 @@ class XcelItronCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 errors.append((endpoint.name, result))
                 continue
             if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    # CancelledError and other non-Exception BaseExceptions
+                    # must propagate instead of being treated as failures.
+                    raise result
                 errors.append((endpoint.name, result))
                 continue
 
@@ -112,21 +119,39 @@ class XcelItronCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # no longer applies.
         async_delete_credentials_issue(self.hass, self._entry_id)
 
-        if errors:
+        if not errors:
+            if self._failing_endpoints:
+                _LOGGER.info(
+                    "All %s meter endpoints recovered", len(self._endpoints)
+                )
+                self._failing_endpoints.clear()
+            return values
+
+        failing_endpoints = {name for name, _ in errors}
+        if failing_endpoints != self._failing_endpoints:
             _LOGGER.warning(
                 "Failed to update %s of %s meter endpoints: %s",
                 len(errors),
                 len(self._endpoints),
-                ", ".join(name for name, _ in errors),
+                ", ".join(sorted(failing_endpoints)),
             )
-            if not values:
-                raise UpdateFailed(
-                    f"All meter endpoints failed: {errors[0][1]}"
-                ) from errors[0][1]
+            self._failing_endpoints = failing_endpoints
+        else:
+            _LOGGER.debug(
+                "Still unable to update %s of %s meter endpoints: %s",
+                len(errors),
+                len(self._endpoints),
+                ", ".join(sorted(failing_endpoints)),
+            )
 
-            # Keep the previous values for endpoints that failed this cycle.
-            if self.data:
-                for key, value in self.data.items():
-                    values.setdefault(key, value)
+        if not values:
+            raise UpdateFailed(
+                f"All meter endpoints failed: {errors[0][1]}"
+            ) from errors[0][1]
+
+        # Keep the previous values for endpoints that failed this cycle.
+        if self.data:
+            for key, value in self.data.items():
+                values.setdefault(key, value)
 
         return values

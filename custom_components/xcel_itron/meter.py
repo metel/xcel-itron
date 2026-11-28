@@ -143,6 +143,14 @@ def _is_tls_error(error: BaseException) -> bool:
     return False
 
 
+def _format_host(host: str) -> str:
+    """Return a host suitable for a URL, bracketing IPv6 literals."""
+    host = host.strip()
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
 def endpoint_data_key(url: str, tag: str) -> str:
     """Return the unique key used for a reading in coordinator data."""
     return f"{url}#{tag}"
@@ -300,7 +308,7 @@ class XcelMeterClient:
         await self.async_open()
         assert self._session is not None
 
-        url = f"https://{self._host}:{self._port}{path}"
+        url = f"https://{_format_host(self._host)}:{self._port}{path}"
         last_error: Exception | None = None
 
         for attempt in range(REQUEST_ATTEMPTS):

@@ -7,8 +7,9 @@ import stat
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 import pytest
 from cryptography import x509
 from packaging.version import Version
@@ -17,11 +18,15 @@ from custom_components.xcel_itron.certificates import (
     CLIENT_CERT_POLICY,
     compute_lfdi_from_certificate,
     generate_client_certificate,
+    resolve_path,
     write_credentials,
 )
 from custom_components.xcel_itron.meter import (
+    MeterAuthError,
+    MeterConnectionError,
     MeterProtocolError,
     XcelMeterClient,
+    _format_host,
     _is_tls_error,
     create_ssl_context,
     endpoint_data_key,
@@ -189,3 +194,305 @@ async def test_hardware_info_missing_field(tmp_path: Path) -> None:
 def test_tls_error_classification() -> None:
     assert _is_tls_error(ssl.SSLError("bad certificate"))
     assert not _is_tls_error(ConnectionRefusedError("Connection refused"))
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("192.168.1.50", "192.168.1.50"),
+        ("meter.local", "meter.local"),
+        ("fe80::1", "[fe80::1]"),
+        ("[fe80::1]", "[fe80::1]"),
+        ("fe80::1%eth0", "[fe80::1%eth0]"),
+    ],
+)
+def test_format_host(host: str, expected: str) -> None:
+    assert _format_host(host) == expected
+
+
+class _FakeResponse:
+    """Minimal aiohttp response used to capture the requested URL."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def text(self) -> str:
+        return self._text
+
+    async def __aenter__(self) -> "_FakeResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+class _FakeSession:
+    """Minimal aiohttp session used to capture the requested URL."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    def get(self, url: str) -> _FakeResponse:
+        self.urls.append(url)
+        return _FakeResponse("ok")
+
+
+@pytest.mark.asyncio
+async def test_async_get_brackets_ipv6_host(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("fe80::1", 8081, cert_path, key_path)
+    session = _FakeSession()
+    client._session = session  # type: ignore[assignment]
+
+    assert await client.async_get_endpoint("/sdev/sdi") == "ok"
+    assert session.urls == ["https://[fe80::1]:8081/sdev/sdi"]
+
+
+def test_supported_config_versions_ignores_invalid_files(tmp_path: Path) -> None:
+    (tmp_path / "endpoints_3_2_50.yaml").write_text("[]")
+    (tmp_path / "endpoints_invalid.yaml").write_text("[]")
+
+    assert supported_config_versions(tmp_path) == [Version("3.2.50")]
+
+
+def test_load_endpoints_invalid_structure(tmp_path: Path) -> None:
+    (tmp_path / "endpoints_1_0.yaml").write_text("not: a list\n")
+
+    with pytest.raises(MeterProtocolError):
+        load_endpoints(Version("1.0"), tmp_path)
+
+
+def test_tls_error_classification_from_message() -> None:
+    assert _is_tls_error(RuntimeError("sslv3 alert handshake failure"))
+
+
+def test_client_host_property(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+
+    assert client.host == "192.168.1.50"
+
+
+@pytest.mark.asyncio
+async def test_async_open_and_close(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+
+    await client.async_open()
+    assert client._session is not None
+
+    await client.async_open()
+    await client.async_close()
+    assert client._session is None
+
+    await client.async_close()
+
+
+class _RaisingSession:
+    """Session whose get() raises before a response is created."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.calls = 0
+
+    def get(self, url: str) -> None:
+        self.calls += 1
+        raise self.error
+
+
+class _RaisingResponse:
+    """Response context manager that raises on entry."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    async def __aenter__(self) -> None:
+        raise self.error
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+class _ResponseSession:
+    """Session that returns a response raising on entry."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def get(self, url: str) -> _RaisingResponse:
+        return _RaisingResponse(self.error)
+
+
+@pytest.mark.asyncio
+async def test_async_get_retries_connection_error(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+    session = _RaisingSession(aiohttp.ClientConnectionError("boom"))
+    client._session = session  # type: ignore[assignment]
+
+    with (
+        patch(
+            "custom_components.xcel_itron.meter.asyncio.sleep",
+            new=AsyncMock(),
+        ),
+        pytest.raises(MeterConnectionError),
+    ):
+        await client.async_get_endpoint("/sdev/sdi")
+
+    assert session.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_async_get_raises_auth_error_on_tls_failure(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+    client._session = _RaisingSession(ssl.SSLError("bad certificate"))  # type: ignore[assignment]
+
+    with pytest.raises(MeterAuthError):
+        await client.async_get_endpoint("/sdev/sdi")
+
+
+@pytest.mark.asyncio
+async def test_async_get_raises_protocol_error_for_http_error(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+    error = aiohttp.ClientResponseError(
+        request_info=Mock(),
+        history=(),
+        status=404,
+    )
+    client._session = _ResponseSession(error)  # type: ignore[assignment]
+
+    with pytest.raises(MeterProtocolError):
+        await client.async_get_endpoint("/sdev/sdi")
+
+
+@pytest.mark.asyncio
+async def test_hardware_info_invalid_xml(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+    client._async_get = AsyncMock(return_value="<not-xml")  # type: ignore[method-assign]
+
+    with pytest.raises(MeterProtocolError):
+        await client.async_get_hardware_info()
+
+
+def test_resolve_path_absolute() -> None:
+    assert resolve_path("/config", "/tmp/cert.pem") == Path("/tmp/cert.pem")
+
+
+def test_select_config_version_skips_other_major() -> None:
+    selected = select_config_version(
+        [Version("2.9.9"), Version("3.2.50")], "3.2.50"
+    )
+
+    assert selected == Version("3.2.50")
+
+
+class _StatusResponse:
+    """Response whose raise_for_status can raise a chosen HTTP error."""
+
+    def __init__(self, status: int | None) -> None:
+        self._status = status
+
+    def raise_for_status(self) -> None:
+        if self._status is not None:
+            raise aiohttp.ClientResponseError(
+                request_info=Mock(),
+                history=(),
+                status=self._status,
+            )
+
+    async def text(self) -> str:
+        return "ok"
+
+    async def __aenter__(self) -> "_StatusResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+class _SequenceSession:
+    """Session returning responses from a fixed status sequence."""
+
+    def __init__(self, statuses: list[int | None]) -> None:
+        self.statuses = statuses
+        self.calls = 0
+
+    def get(self, url: str) -> _StatusResponse:
+        self.calls += 1
+        return _StatusResponse(self.statuses.pop(0))
+
+
+@pytest.mark.asyncio
+async def test_async_get_retries_server_error(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+    session = _SequenceSession([503, None])
+    client._session = session  # type: ignore[assignment]
+
+    with patch(
+        "custom_components.xcel_itron.meter.asyncio.sleep",
+        new=AsyncMock(),
+    ):
+        assert await client.async_get_endpoint("/sdev/sdi") == "ok"
+
+    assert session.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_async_get_retries_timeout(tmp_path: Path) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+    session = _RaisingSession(TimeoutError("timed out"))
+    client._session = session  # type: ignore[assignment]
+
+    with (
+        patch(
+            "custom_components.xcel_itron.meter.asyncio.sleep",
+            new=AsyncMock(),
+        ),
+        pytest.raises(MeterConnectionError),
+    ):
+        await client.async_get_endpoint("/sdev/sdi")
+
+    assert session.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_async_get_raises_auth_error_on_tls_client_error(
+    tmp_path: Path,
+) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+    client._session = _RaisingSession(  # type: ignore[assignment]
+        aiohttp.ClientConnectionError("sslv3 alert handshake failure")
+    )
+
+    with pytest.raises(MeterAuthError):
+        await client.async_get_endpoint("/sdev/sdi")
+
+
+@pytest.mark.asyncio
+async def test_async_get_raises_auth_error_for_tls_last_error(
+    tmp_path: Path,
+) -> None:
+    cert_path, key_path, _ = _write_cert(tmp_path)
+    client = XcelMeterClient("192.168.1.50", 8081, cert_path, key_path)
+    session = _RaisingSession(TimeoutError("sslv3 alert handshake failure"))
+    client._session = session  # type: ignore[assignment]
+
+    with (
+        patch(
+            "custom_components.xcel_itron.meter.asyncio.sleep",
+            new=AsyncMock(),
+        ),
+        pytest.raises(MeterAuthError),
+    ):
+        await client.async_get_endpoint("/sdev/sdi")
+
+    assert session.calls == 3

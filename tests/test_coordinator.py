@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from datetime import timedelta
 
 import pytest
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.xcel_itron.const import DOMAIN
 from custom_components.xcel_itron.coordinator import XcelItronCoordinator
@@ -66,7 +69,7 @@ class FakeClient:
     def __init__(
         self,
         responses: dict[str, str] | None = None,
-        errors: dict[str, Exception] | None = None,
+        errors: dict[str, BaseException] | None = None,
     ) -> None:
         self.responses = responses or {}
         self.errors = errors or {}
@@ -84,7 +87,7 @@ def _coordinator(hass, client: FakeClient) -> XcelItronCoordinator:
         ENDPOINTS,
         build_sensor_specs(ENDPOINTS),
         timedelta(seconds=30),
-        "entry",
+        MockConfigEntry(domain=DOMAIN, entry_id="entry"),
         "CLIENTLFDI",
     )
 
@@ -153,3 +156,77 @@ async def test_auth_error_creates_and_clears_issue(hass) -> None:
     await coordinator._async_update_data()
 
     assert registry.async_get_issue(DOMAIN, issue_id) is None
+
+
+@pytest.mark.asyncio
+async def test_cancellation_is_not_treated_as_failure(hass) -> None:
+    coordinator = _coordinator(
+        hass,
+        FakeClient(RESPONSES, {"/demand": asyncio.CancelledError()}),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await coordinator._async_update_data()
+
+
+@pytest.mark.asyncio
+async def test_repeated_failure_logs_warning_once(hass, caplog) -> None:
+    coordinator = _coordinator(
+        hass,
+        FakeClient(RESPONSES, {"/summation": MeterConnectionError("boom")}),
+    )
+    coordinator.data = {"/summation#value": 1.0}
+
+    with caplog.at_level(logging.WARNING):
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.getMessage().startswith("Failed to update")
+    ]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_logs_info_once(hass, caplog) -> None:
+    client = FakeClient(RESPONSES, {"/summation": MeterConnectionError("boom")})
+    coordinator = _coordinator(hass, client)
+    coordinator.data = {"/summation#value": 1.0}
+
+    with caplog.at_level(logging.INFO):
+        await coordinator._async_update_data()
+        client.errors.clear()
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+
+    recovered = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and "recovered" in record.getMessage()
+    ]
+    assert len(recovered) == 1
+
+
+@pytest.mark.asyncio
+async def test_parse_error_is_treated_as_endpoint_failure(hass) -> None:
+    coordinator = _coordinator(
+        hass,
+        FakeClient({**RESPONSES, "/summation": "<not-xml"}),
+    )
+    coordinator.data = {"/summation#value": 1.0}
+
+    data = await coordinator._async_update_data()
+
+    assert data["/demand#value"] == 1234.0
+    assert data["/summation#value"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_readings_without_matching_specs_are_ignored(hass) -> None:
+    coordinator = _coordinator(hass, FakeClient(RESPONSES))
+    coordinator._specs.clear()
+
+    assert await coordinator._async_update_data() == {}

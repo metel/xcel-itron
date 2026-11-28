@@ -76,7 +76,7 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
         return vol.Schema(
             {
                 vol.Required(CONF_HOST, default=self._host or ""): vol.All(
-                    str, vol.Length(min=1)
+                    str, vol.Strip, vol.Length(min=1)
                 ),
                 vol.Required(CONF_PORT, default=self._port): vol.All(
                     vol.Coerce(int), vol.Range(min=1, max=65535)
@@ -117,6 +117,9 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
             self._host = user_input[CONF_HOST].strip()
             self._port = user_input[CONF_PORT]
             self._name = user_input[CONF_NAME].strip() or DEFAULT_NAME
+            self._async_abort_entries_match(
+                {CONF_HOST: self._host, CONF_PORT: self._port}
+            )
 
             if user_input[CONF_CREDENTIAL_MODE] == CREDENTIAL_MODE_GENERATE:
                 return await self.async_step_lfdi()
@@ -199,6 +202,7 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_NAME: self._name,
                     CONF_CERT_PATH: cert_path,
                     CONF_KEY_PATH: key_path,
+                    CONF_CREDENTIAL_MODE: CREDENTIAL_MODE_GENERATE,
                 },
             )
 
@@ -218,6 +222,7 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            hardware = None
             cert_path = resolve_path(
                 self.hass.config.path(), user_input[CONF_CERT_PATH].strip()
             )
@@ -249,7 +254,7 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
                         errors["base"] = "invalid_certificate"
                     else:
                         try:
-                            await client.async_get_hardware_info()
+                            hardware = await client.async_get_hardware_info()
                         except MeterAuthError:
                             errors["base"] = "invalid_auth"
                         except MeterConnectionError:
@@ -259,7 +264,12 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
                         finally:
                             await client.async_close()
 
-                    if not errors:
+                    if not errors and hardware is not None:
+                        # The meter LFDI identifies the physical device, so it
+                        # prevents the same meter being configured twice even
+                        # when a different client certificate is used.
+                        await self.async_set_unique_id(hardware.lfdi)
+                        self._abort_if_unique_id_configured()
                         return self.async_create_entry(
                             title=self._name,
                             data={
@@ -268,6 +278,7 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
                                 CONF_NAME: self._name,
                                 CONF_CERT_PATH: user_input[CONF_CERT_PATH].strip(),
                                 CONF_KEY_PATH: user_input[CONF_KEY_PATH].strip(),
+                                CONF_CREDENTIAL_MODE: CREDENTIAL_MODE_EXISTING,
                             },
                         )
 
@@ -287,6 +298,7 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             host = user_input[CONF_HOST].strip()
             port = user_input[CONF_PORT]
+            self._async_abort_entries_match({CONF_HOST: host, CONF_PORT: port})
             cert_path = resolve_path(
                 self.hass.config.path(), entry.data[CONF_CERT_PATH]
             )
@@ -323,7 +335,7 @@ class XcelItronConfigFlow(ConfigFlow, domain=DOMAIN):
                         default=user_input.get(CONF_HOST, entry.data[CONF_HOST])
                         if user_input
                         else entry.data[CONF_HOST],
-                    ): vol.All(str, vol.Length(min=1)),
+                    ): vol.All(str, vol.Strip, vol.Length(min=1)),
                     vol.Required(
                         CONF_PORT,
                         default=user_input.get(CONF_PORT, entry.data[CONF_PORT])
